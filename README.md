@@ -1,11 +1,12 @@
 # OneHandUI engine
 
-Prebuilt binaries for [OneHandUI](https://github.com/sophie-maney/onehandui), a local image generation app for Apple Silicon Macs. OneHandUI's setup downloads them from this repo's releases.
+Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a local image generation app for Apple Silicon Macs. OneHandUI's setup downloads them from this repo's releases.
 
 - `gRPCServerCLI`: the [Draw Things](https://github.com/drawthingsai/draw-things-community) gRPC server, v26.1128.0 (commit `cb2d4c61d1b58816ce1843481e74293a240e5bf4`), with OneHandUI's patches:
   - `0001-ip-adapter-reference-select.patch`
   - `0002-regional-prompts.patch`
   - `0003-prompt-escapes.patch`
+  - `0004-textual-inversions.patch`
 - `dt-lora-import`: converts LoRAs to the engine's format with Draw Things' own importer (`dt-lora-import/`).
 
 Each release is named `engine-<id>`, where the id is a hash of the files here. The binaries are gzipped; OneHandUI checks them against the SHA-256s it pins.

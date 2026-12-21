@@ -1,0 +1,53 @@
+diff --git a/Apps/gRPCServerCLI/gRPCServerCLI.swift b/Apps/gRPCServerCLI/gRPCServerCLI.swift
+index 9cf15405..9daec224 100644
+--- a/Apps/gRPCServerCLI/gRPCServerCLI.swift
++++ b/Apps/gRPCServerCLI/gRPCServerCLI.swift
+@@ -138,11 +138,22 @@ private func createLocalImageGenerator(queue: DispatchQueue) -> (String, LocalIm
+     ], unknownToken: "<unk>", startToken: "<s>", endToken: "</s>")
+   let tokenizerGemma3 = SentencePieceTokenizer(
+     data: BinaryResources.gemma3_spiece_model, startToken: 2, endToken: nil, tokenShift: 0)
++  // OneHandUI: the tokenizers are read through autoclosures, so this runs for every prompt and
++  // picks up the embeddings sent with that request. Stock, they know no keywords at all.
++  func withTextualInversions(_ tokenizer: TextualInversionAttentionCLIPTokenizer)
++    -> TextualInversionAttentionCLIPTokenizer
++  {
++    var tokenizer = tokenizer
++    tokenizer.textualInversions = TextualInversionZoo.keywords
++    return tokenizer
++  }
+   return (
+     tempDir,
+     LocalImageGenerator(
+-      queue: queue, configurations: configurations, workspace: workspace, tokenizerV1: tokenizerV1,
+-      tokenizerV2: tokenizerV2, tokenizerXL: tokenizerXL, tokenizerKandinsky: tokenizerKandinsky,
++      queue: queue, configurations: configurations, workspace: workspace,
++      tokenizerV1: withTextualInversions(tokenizerV1),
++      tokenizerV2: withTextualInversions(tokenizerV2), tokenizerXL: withTextualInversions(tokenizerXL),
++      tokenizerKandinsky: tokenizerKandinsky,
+       tokenizerT5: tokenizerT5, tokenizerPileT5: tokenizerPileT5,
+       tokenizerChatGLM3: tokenizerChatGLM3, tokenizerLlama3: tokenizerLlama3,
+       tokenizerUMT5: tokenizerUMT5, tokenizerQwen25: tokenizerQwen25,
+diff --git a/Libraries/ModelZoo/Sources/TextualInversionZoo.swift b/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
+index 6547dd64..9e761146 100644
+--- a/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
++++ b/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
+@@ -171,7 +171,19 @@ public struct TextualInversionZoo: DownloadZoo {
+     return ModelZoo.isModelDownloaded(name, memorizedBy: memorizedBy)
+   }
+ 
++  // OneHandUI: the keywords of every embedding the engine knows, the request's own (overrideMapping)
++  // first. The gRPC server's CLIP tokenizers read them, so "<keyword>" in a prompt selects it.
++  public static var keywords: [String] {
++    var seen = Set<String>()
++    return (overrideMapping.values.map { $0.keyword }.sorted()
++      + availableSpecifications.map { $0.keyword }).filter { seen.insert($0).inserted }
++  }
++
+   public static func modelFromKeyword(_ keyword: String, potentials: [String]) -> String? {
++    // OneHandUI: embeddings sent with the request win, like overrideMapping does for specifications.
++    if let file = overrideMapping.values.filter({ $0.keyword == keyword }).map({ $0.file }).min() {
++      return file
++    }
+     guard !potentials.isEmpty else {
+       return fileMappingFromKeyword[keyword]?.last
+     }
