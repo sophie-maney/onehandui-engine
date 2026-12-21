@@ -1,0 +1,28 @@
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index 56841cc4..b559bdd6 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -2733,7 +2733,8 @@ extension LocalImageGenerator {
+         tiledDiffusion: tiledDiffusion, usesFlashAttention: usesFlashAttention,
+         startStep: startStep, endStep: endStep, controlMode: controlMode,
+         globalAveragePooling: globalAveragePooling, transformerBlocks: transformerBlocks,
+-        targetBlocks: control.targetBlocks, imageEncoderVersion: imageEncoderVersion,
++        targetBlocks: control.targetBlocks.filter { !$0.hasPrefix("ref:") },
++        imageEncoderVersion: imageEncoderVersion,
+         deviceProperties: DeviceCapability.deviceProperties, ipAdapterConfig: ipAdapterConfig,
+         firstStage: firstStage)
+       func customRGB(_ convert: Bool) -> DynamicGraph.Tensor<FloatType>? {
+@@ -3188,6 +3189,13 @@ extension LocalImageGenerator {
+         return nil
+       case .ipadapterplus, .ipadapterfull, .redux:
+         var shuffles = shuffles
++        // OneHandUI: "ref:<index>" entries in target_blocks pick which reference images
++        // (shuffle hints) this control uses, so each reference can act on different blocks.
++        let refs = control.targetBlocks.compactMap { $0.hasPrefix("ref:") ? Int($0.dropFirst(4)) : nil }
++        if !refs.isEmpty {
++          shuffles = refs.compactMap { $0 >= 0 && $0 < shuffles.count ? shuffles[$0] : nil }
++          guard !shuffles.isEmpty else { return nil }
++        }
+         if shuffles.isEmpty {
+           guard let custom = custom else { return nil }
+           shuffles = [(custom, 1)]

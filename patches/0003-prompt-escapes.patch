@@ -1,0 +1,20 @@
+diff --git a/Libraries/Tokenizer/Sources/Attention.swift b/Libraries/Tokenizer/Sources/Attention.swift
+index c3ce1d9e..7d578bf1 100644
+--- a/Libraries/Tokenizer/Sources/Attention.swift
++++ b/Libraries/Tokenizer/Sources/Attention.swift
+@@ -41,6 +41,15 @@ extension AttentionCLIPTokenizer: Tokenizer {
+     while i > text.startIndex {
+       i = text.index(before: i)
+       let c = text[i]
++      // OneHandUI: "\(" "\)" "\[" "\]" are literal brackets, as in other UIs ("tails \(sonic\)").
++      if c == "(" || c == ")" || c == "[" || c == "]", i > text.startIndex,
++        text[text.index(before: i)] == "\\"
++      {
++        characters.append(String(c))
++        characterWeights.append(scales.last!)
++        i = text.index(before: i)  // Drop the backslash.
++        continue
++      }
+       switch c {
+       case ")":
+         // Look ahead to see if there is a manually specified scale. Ignoring white space.

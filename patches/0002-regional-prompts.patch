@@ -1,0 +1,596 @@
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index b559bdd6..185a3218 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -1173,6 +1173,23 @@ extension LocalImageGenerator {
+         ModelZoo.isModelDownloaded($0) ? $0 : nil
+       }) ?? ModelZoo.defaultSpecification.file
+     let modelVersion = ModelZoo.versionForModel(file)
++    // OneHandUI: regional prompts (character prompts). SDXL attends each part in its own
++    // region; other models get all parts as one prompt, one line each.
++    var text = text
++    var negativeText = negativeText
++    RegionalPrompts.current = nil
++    let (baseText, baseNegativeText, regionalPlan) = RegionalPrompts.parse(
++      text: text, negativeText: negativeText)
++    if let plan = regionalPlan {
++      if modelVersion == .sdxlBase && plan.prompts.count > 1 && !configuration.tiledDiffusion {
++        text = baseText
++        negativeText = baseNegativeText
++        RegionalPrompts.current = plan
++      } else {
++        (text, negativeText) = RegionalPrompts.merged(plan)
++      }
++    }
++    defer { RegionalPrompts.current = nil }
+     if audio != nil || audioContext != nil {
+       guard mask == nil else { return (nil, nil, 1) }
+       switch modelVersion {
+@@ -4647,6 +4664,18 @@ extension LocalImageGenerator {
+         unconditionalAttentionWeights: unconditionalAttentionWeights,
+         attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
+         batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
++      if let regional = encodeRegionalPrompts(
++        graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
++        modifier: modifier, paddedTextEncodingLength: paddedTextEncodingLength,
++        potentials: potentials, configuration: configuration, textEncoderFiles: textEncoderFiles,
++        isCfgEnabled: isCfgEnabled, isMFAEnabled: isMFAEnabled,
++        externalOnDemand: textEncoderExternalOnDemand, clipSkip: clipSkip, lora: lora,
++        batchSize: batchSize, c: c)
++      {
++        c = regional.0
++        tokenLengthUncond = regional.1
++        tokenLengthCond = regional.1
++      }
+       guard feedback(.textEncoded, signposts, nil) else { return (nil, nil, 1) }
+       var maskedImage: DynamicGraph.Tensor<FloatType>? = nil
+       var mask: DynamicGraph.Tensor<FloatType>? = nil
+@@ -6026,6 +6055,18 @@ extension LocalImageGenerator {
+         unconditionalAttentionWeights: unconditionalAttentionWeights,
+         attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
+         batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
++      if let regional = encodeRegionalPrompts(
++        graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
++        modifier: modifier, paddedTextEncodingLength: paddedTextEncodingLength,
++        potentials: potentials, configuration: configuration, textEncoderFiles: textEncoderFiles,
++        isCfgEnabled: isCfgEnabled, isMFAEnabled: isMFAEnabled,
++        externalOnDemand: textEncoderExternalOnDemand, clipSkip: clipSkip, lora: lora,
++        batchSize: batchSize, c: c)
++      {
++        c = regional.0
++        tokenLengthUncond = regional.1
++        tokenLengthCond = regional.1
++      }
+       guard feedback(.textEncoded, signposts, nil) else { return (nil, nil, 1) }
+       var firstStage = FirstStage<FloatType>(
+         filePath: firstStageFilePath, version: modelVersion,
+@@ -7528,6 +7569,18 @@ extension LocalImageGenerator {
+         unconditionalAttentionWeights: unconditionalAttentionWeights,
+         attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
+         batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
++      if let regional = encodeRegionalPrompts(
++        graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
++        modifier: modifier, paddedTextEncodingLength: paddedTextEncodingLength,
++        potentials: potentials, configuration: configuration, textEncoderFiles: textEncoderFiles,
++        isCfgEnabled: isCfgEnabled, isMFAEnabled: isMFAEnabled,
++        externalOnDemand: textEncoderExternalOnDemand, clipSkip: clipSkip, lora: lora,
++        batchSize: batchSize, c: c)
++      {
++        c = regional.0
++        tokenLengthUncond = regional.1
++        tokenLengthCond = regional.1
++      }
+       guard feedback(.textEncoded, signposts, nil) else { return nil }
+       var firstStage = FirstStage<FloatType>(
+         filePath: firstStageFilePath, version: modelVersion,
+@@ -8493,6 +8546,18 @@ extension LocalImageGenerator {
+         unconditionalAttentionWeights: unconditionalAttentionWeights,
+         attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
+         batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
++      if let regional = encodeRegionalPrompts(
++        graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
++        modifier: modifier, paddedTextEncodingLength: paddedTextEncodingLength,
++        potentials: potentials, configuration: configuration, textEncoderFiles: textEncoderFiles,
++        isCfgEnabled: isCfgEnabled, isMFAEnabled: isMFAEnabled,
++        externalOnDemand: textEncoderExternalOnDemand, clipSkip: clipSkip, lora: lora,
++        batchSize: batchSize, c: c)
++      {
++        c = regional.0
++        tokenLengthUncond = regional.1
++        tokenLengthCond = regional.1
++      }
+       guard feedback(.textEncoded, signposts, nil) else { return nil }
+       var firstStage = FirstStage<FloatType>(
+         filePath: firstStageFilePath, version: modelVersion,
+@@ -9128,3 +9193,97 @@ extension LocalImageGenerator {
+     }
+   }
+ }
++
++
++// OneHandUI: regional prompts.
++extension LocalImageGenerator {
++  // Encodes every region part on its own and joins the encodings along the token axis, after the
++  // base part in c. Returns the new conditions and their token length, or nil without regions.
++  fileprivate func encodeRegionalPrompts(
++    graph: DynamicGraph, modelVersion: ModelVersion, textEncoderVersion: TextEncoderVersion?,
++    modifier: SamplerModifier, paddedTextEncodingLength: Int, potentials: [String],
++    configuration: GenerationConfiguration, textEncoderFiles: [String], isCfgEnabled: Bool,
++    isMFAEnabled: Bool, externalOnDemand: Bool, clipSkip: Int, lora: [LoRAConfiguration],
++    batchSize: Int, c: [DynamicGraph.Tensor<FloatType>]
++  ) -> ([DynamicGraph.Tensor<FloatType>], Int)? {
++    guard var plan = RegionalPrompts.current, modelVersion == .sdxlBase, plan.prompts.count > 1,
++      let first = c.first, first.shape.count == 3
++    else {
++      RegionalPrompts.current = nil
++      return nil
++    }
++    let baseLength = first.shape[1]
++    var parts = [c]
++    for i in 1..<plan.prompts.count {
++      let (
++        tokensTensors, positionTensors, embedMask, injectedEmbeddings,
++        unconditionalAttentionWeights, attentionWeights, hasNonOneWeights, tokenLengthUncond0,
++        tokenLengthCond0, lengthsOfUncond, lengthsOfCond
++      ) = tokenize(
++        graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
++        modifier: modifier, paddedTextEncodingLength: paddedTextEncodingLength,
++        text: plan.prompts[i], negativeText: plan.negativePrompts[i],
++        negativePromptForImagePrior: configuration.negativePromptForImagePrior,
++        potentials: potentials, T5TextEncoder: configuration.t5TextEncoder, clipL: nil,
++        openClipG: nil, t5: nil, images: 0)
++      var tokenLengthUncond = tokenLengthUncond0
++      var tokenLengthCond = tokenLengthCond0
++      let tokenLength = max(tokenLengthUncond, tokenLengthCond)
++      let textEncoder = TextEncoder<FloatType>(
++        filePaths: textEncoderFiles.map { ModelZoo.filePathForModelDownloaded($0) },
++        version: modelVersion, textEncoderVersion: textEncoderVersion,
++        isCfgEnabled: isCfgEnabled,
++        usesFlashAttention: isMFAEnabled && DeviceCapability.isMFACausalAttentionMaskSupported,
++        injectEmbeddings: !injectedEmbeddings.isEmpty,
++        externalOnDemand: externalOnDemand,
++        deviceProperties: DeviceCapability.deviceProperties, weightsCache: weightsCache,
++        maxLength: tokenLength, clipSkip: clipSkip, lora: lora)
++      let textEncodings = modelPreloader.consumeTextModels(
++        textEncoder.encode(
++          tokenLengthUncond: &tokenLengthUncond, tokenLengthCond: &tokenLengthCond,
++          tokens: tokensTensors, positions: positionTensors, mask: embedMask,
++          injectedEmbeddings: injectedEmbeddings, images: [],
++          lengthsOfUncond: lengthsOfUncond, lengthsOfCond: lengthsOfCond,
++          injectedTextEmbeddings: [], modifier: modifier,
++          textModels: modelPreloader.retrieveTextModels(textEncoder: textEncoder)),
++        textEncoder: textEncoder)
++      let (part, _) = repeatConditionsToMatchBatchSize(
++        c: textEncodings, extraProjection: nil,
++        unconditionalAttentionWeights: unconditionalAttentionWeights,
++        attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
++        batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
++      guard part.count == c.count, let partFirst = part.first, partFirst.shape.count == 3 else {
++        RegionalPrompts.current = nil
++        return nil
++      }
++      parts.append(part)
++    }
++    // Join every tensor that has a token axis; keep the base part's pooled embedding.
++    var ranges = [Range<Int>]()
++    var offset = 0
++    for part in parts {
++      let length = part[0].shape[1]
++      ranges.append(offset..<(offset + length))
++      offset += length
++    }
++    var joined = [DynamicGraph.Tensor<FloatType>]()
++    for (j, tensor) in c.enumerated() {
++      let shape = tensor.shape
++      guard shape.count == 3, shape[1] == baseLength,
++        parts.allSatisfy({ $0[j].shape.count == 3 && $0[j].shape[0] == shape[0] && $0[j].shape[2] == shape[2] })
++      else {
++        joined.append(tensor)
++        continue
++      }
++      var result = graph.variable(
++        tensor.kind, .HWC(shape[0], offset, shape[2]), of: FloatType.self)
++      for (part, range) in zip(parts, ranges) {
++        result[0..<shape[0], range, 0..<shape[2]] = part[j]
++      }
++      joined.append(result)
++    }
++    plan.tokenRanges = ranges
++    RegionalPrompts.current = plan
++    return (joined, offset)
++  }
++}
+diff --git a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+index 3609948f..84356266 100644
+--- a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
++++ b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+@@ -112,6 +112,7 @@ public final class ModelPreloader {
+   private var unetLoRA: [LoRAConfiguration]? = nil
+   private var unetTokenLengthUncond: Int = 77
+   private var unetTokenLengthCond: Int = 77
++  private var unetRegional: [Range<Int>] = []  // OneHandUI
+   private var unetScale: DeviceCapability.Scale? = nil
+   private var unetGuidanceEmbed: Bool? = nil
+ 
+@@ -1388,7 +1389,8 @@ extension ModelPreloader {
+       unetTiledDiffusion == sampler.tiledDiffusion,
+       unetGuidanceEmbed == sampler.isGuidanceEmbedEnabled,
+       unetLoRA == sampler.lora, unetTokenLengthUncond == tokenLengthUncond,
+-      unetTokenLengthCond == tokenLengthCond
++      unetTokenLengthCond == tokenLengthCond,
++      unetRegional == (RegionalPrompts.current?.graphSignature ?? [])
+     else {
+       unet = UNetWrapper()
+       return [nil]
+@@ -1425,6 +1427,7 @@ extension ModelPreloader {
+       unetScale = scale
+       unetTokenLengthUncond = tokenLengthUncond
+       unetTokenLengthCond = tokenLengthCond
++      unetRegional = RegionalPrompts.current?.graphSignature ?? []
+       return x.x
+     }
+     switch sampler.version {
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+index 3129ae6f..3beae5ec 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+@@ -640,6 +640,8 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
+   var unetWeightMapper: ModelWeightMapper? = nil
+   var timeEmbed: Model? = nil
+   var modifier: SamplerModifier = .none
++  // OneHandUI: (height, width) of each cross-attention block taking regional prompt masks.
++  var regionalLevels: [(Int, Int)] = []
+   var yTileWeightsAndIndexes: [[(weight: Float, index: Int, offset: Int)]]? = nil
+   var xTileWeightsAndIndexes: [[(weight: Float, index: Int, offset: Int)]]? = nil
+   let isCancelled = ManagedAtomic<Bool>(false)
+@@ -1118,6 +1120,14 @@ extension UNetFromNNC {
+             LoRAConfiguration: configuration
+           )
+       } else {
++        // OneHandUI: regional prompts need equal token lengths and no tiling.
++        if let plan = RegionalPrompts.current, plan.tokenRanges.count > 1,
++          !tiledDiffusion.isEnabled, tokenLengthUncond == tokenLengthCond,
++          plan.tokenRanges.last?.upperBound == tokenLengthCond
++        {
++          RegionalPrompts.building = plan.tokenRanges
++        }
++        RegionalPrompts.builtLevels = []
+         (model, _, unetWeightMapper) =
+           UNetXL(
+             batchSize: batchSize, startHeight: tiledHeight, startWidth: tiledWidth,
+@@ -1130,6 +1140,9 @@ extension UNetFromNNC {
+             injectControls: injectControlsAndAdapters.injectControls, isTemporalMixEnabled: false,
+             of: FloatType.self
+           )
++        regionalLevels = RegionalPrompts.builtLevels
++        RegionalPrompts.building = nil
++        RegionalPrompts.builtLevels = []
+       }
+       unet = ModelBuilderOrModel.model(model)
+     case .sdxlRefiner:
+@@ -2381,6 +2394,7 @@ extension UNetFromNNC {
+         fatalError()
+       }
+     }
++    c = interleaveRegionalMasks(c, graph: xT.graph)
+     var inputs = [DynamicGraph.AnyTensor]()
+     if let extraProjection = extraProjection {
+       inputs.append(extraProjection.reshaped(.WC(batchSize, 384 * 4)))
+@@ -6150,6 +6164,7 @@ extension UNetFromNNC {
+         fatalError()
+       }
+     }
++    c = interleaveRegionalMasks(c, graph: xT.graph)
+     if tiledDiffusion.isEnabled {
+       return tiledDiffuse(
+         tiledDiffusion: tiledDiffusion, xT: xT, inputs: (timestep.map { [$0] } ?? []) + c,
+@@ -6203,3 +6218,29 @@ extension UNetFromNNC {
+     teaCache = nil
+   }
+ }
++
++
++extension UNetFromNNC {
++  // OneHandUI: c is [y, (k, v, ip k/v...) per cross-attention block]. Insert each block's
++  // regional prompt masks after its group, matching the order UNetXL took the inputs in.
++  func interleaveRegionalMasks(_ c: [DynamicGraph.AnyTensor], graph: DynamicGraph)
++    -> [DynamicGraph.AnyTensor]
++  {
++    guard !regionalLevels.isEmpty, let plan = RegionalPrompts.current else { return c }
++    let group = (c.count - 1) / regionalLevels.count
++    precondition(group * regionalLevels.count == c.count - 1)
++    var cache = [Int: [DynamicGraph.AnyTensor]]()
++    var newC = [c[0]]
++    for (i, level) in regionalLevels.enumerated() {
++      newC.append(contentsOf: c[(1 + i * group)..<(1 + (i + 1) * group)])
++      let key = level.0 * 100_000 + level.1
++      if cache[key] == nil {
++        cache[key] = RegionalPrompts.masks(
++          plan: plan, height: level.0, width: level.1, of: FloatType.self
++        ).map { graph.variable($0.toGPU(0)) }
++      }
++      newC.append(contentsOf: cache[key]!)
++    }
++    return newC
++  }
++}
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
+index bd1f0d3e..46ceeb6c 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
+@@ -64,6 +64,50 @@ func CrossAttentionKeysAndValues(
+   let keys = Input()
+   let values = Input()
+   let toqueries = Dense(count: k * h, noBias: true, flags: flags)
++  if let ranges = RegionalPrompts.building, t.0 == t.1 {
++    // OneHandUI: attention couple. Attend each prompt part on its own, blend by the masks.
++    let queries = toqueries(x).reshaped([b, hw, h, k])
++    let sdpaFlags: Functional.GEMMFlag =
++      upcastAttention ? [] : (usesFlashAttention == .quantized ? [.Int8] : [.Float16])
++    let masks = ranges.map { _ in Input() }
++    var out: Model.IO? = nil
++    for (i, range) in ranges.enumerated() {
++      // One batch item at a time: a token range of one item is contiguous memory, which the
++      // attention kernel needs (the stock uncond/cond split does the same).
++      var items = [Model.IO]()
++      for j in 0..<b {
++        let partQueries = queries.reshaped(
++          [1, hw, h, k], offset: [j, 0, 0, 0], strides: [hw * h * k, h * k, k, 1])
++        let partKeys = keys.reshaped(
++          [1, range.count, h, k], offset: [j, range.lowerBound, 0, 0],
++          strides: [t.0 * h * k, h * k, k, 1])
++        let partValues = values.reshaped(
++          [1, range.count, h, k], offset: [j, range.lowerBound, 0, 0],
++          strides: [t.0 * h * k, h * k, k, 1])
++        items.append(
++          ScaledDotProductAttention(scale: 1.0 / Float(k).squareRoot(), flags: sdpaFlags)(
++            partQueries, partKeys, partValues
++          ).reshaped([1, hw, h * k]))
++      }
++      let part = (b == 1 ? items[0] : Concat(axis: 0)(items)) .* masks[i]
++      out = out.map { $0 + part } ?? part
++    }
++    var result = out!
++    var ipKVs = [Input]()
++    for _ in injectIPAdapterLengths {
++      let ipKeys = Input()
++      let ipValues = Input()
++      result =
++        result
++        + ScaledDotProductAttention(scale: 1.0 / Float(k).squareRoot(), flags: sdpaFlags)(
++          queries, ipKeys, ipValues
++        ).reshaped([b, hw, h * k])
++      ipKVs.append(contentsOf: [ipKeys, ipValues])
++    }
++    let unifyheads = Dense(count: k * h, flags: flags)
++    result = unifyheads(result)
++    return (toqueries, unifyheads, Model([x, keys, values] + ipKVs + masks, [result]))
++  }
+   if usesFlashAttention != .none {
+     if t.0 == t.1 {
+       let queries = toqueries(x).reshaped([b, hw, h, k])
+@@ -288,6 +332,8 @@ private func BasicTransformerBlock(
+   let toqueries2: Model?
+   let unifyheads2: Model?
+   let ipKVs = (0..<(injectIPAdapterLengths.count * 2)).map { _ in Input() }
++  let regionMasks =
++    (t.0 == 1 && t.1 == 1) ? [] : (0..<RegionalPrompts.maskCount).map { _ in Input() }
+   if t.0 == 1 && t.1 == 1 {
+     out = values + residual
+     keys = nil
+@@ -302,7 +348,7 @@ private func BasicTransformerBlock(
+       k: k, h: h, b: b, hw: hw, t: t, upcastAttention: upcastAttention,
+       injectIPAdapterLengths: injectIPAdapterLengths,
+       usesFlashAttention: isTemporalMixEnabled ? .none : usesFlashAttention, flags: flags)
+-    out = attn2([out, keys2, values] + ipKVs) + residual
++    out = attn2([out, keys2, values] + ipKVs + regionMasks) + residual
+     keys = keys2
+     layerNorm2 = layerNorm
+     toqueries2 = toqueries
+@@ -499,7 +545,7 @@ private func BasicTransformerBlock(
+     return mapping
+   }
+   if let keys = keys {
+-    return (reader, mapper, Model([x, keys, values] + ipKVs, [out]))
++    return (reader, mapper, Model([x, keys, values] + ipKVs + regionMasks, [out]))
+   } else {
+     return (reader, mapper, Model([x, values] + ipKVs, [out]))
+   }
+@@ -878,7 +924,12 @@ private func SpatialTransformer<FloatType: TensorNumeric & BinaryFloatingPoint>(
+         isTemporalMixEnabled: isTemporalMixEnabled)
+       let ipKVs = (0..<(injectIPAdapterLengths.count * 2)).map { _ in Input() }
+       kvs.append(contentsOf: ipKVs)
+-      out = block([out, keys, values] + ipKVs)
++      let regionMasks = (0..<RegionalPrompts.maskCount).map { _ in Input() }
++      if !regionMasks.isEmpty {
++        kvs.append(contentsOf: regionMasks)
++        RegionalPrompts.builtLevels.append((height, width))
++      }
++      out = block([out, keys, values] + ipKVs + regionMasks)
+       readers.append(reader)
+       mappers.append(mapper)
+       if let timeEmb = timeEmb, let mixFactor = mixFactor {
+@@ -1018,7 +1069,7 @@ func BlockLayer<FloatType: TensorNumeric & BinaryFloatingPoint>(
+         c.append(contentsOf: (0..<(attentionBlock + 1)).map { _ in Input() })
+       }
+     } else {
+-      c = (0..<(attentionBlock * (injectIPAdapterLengths.count + 1) * 2)).map { _ in Input() }
++      c = (0..<(attentionBlock * ((injectIPAdapterLengths.count + 1) * 2 + RegionalPrompts.maskCount))).map { _ in Input() }
+       if isTemporalMixEnabled {
+         c.append(contentsOf: (0..<(attentionBlock * 2 + 1)).map { _ in Input() })
+       }
+@@ -1421,7 +1472,7 @@ func MiddleBlock<FloatType: TensorNumeric & BinaryFloatingPoint>(
+   if embeddingLength.0 == 1 && embeddingLength.1 == 1 {
+     kvs = (0..<(attentionBlock * (injectIPAdapterLengths.count + 1))).map { _ in Input() }
+   } else {
+-    kvs = (0..<(attentionBlock * (injectIPAdapterLengths.count + 1) * 2)).map { _ in Input() }
++    kvs = (0..<(attentionBlock * ((injectIPAdapterLengths.count + 1) * 2 + RegionalPrompts.maskCount))).map { _ in Input() }
+   }
+   let transformerReader: PythonReader?
+   let transformerMapper: ModelWeightMapper?
+@@ -2147,7 +2198,7 @@ func InputBlocks<FloatType: TensorNumeric & BinaryFloatingPoint>(
+           c.append(contentsOf: (0..<(attentionBlock[j] + 1)).map { _ in Input() })
+         }
+       } else {
+-        c = (0..<(attentionBlock[j] * (injectIPAdapterLengths.count + 1) * 2)).map { _ in Input() }
++        c = (0..<(attentionBlock[j] * ((injectIPAdapterLengths.count + 1) * 2 + RegionalPrompts.maskCount))).map { _ in Input() }
+         if isTemporalMixEnabled && attentionBlock[j] > 0 {
+           c.append(contentsOf: (0..<(attentionBlock[j] * 2 + 1)).map { _ in Input() })
+         }
+@@ -2288,7 +2339,7 @@ func OutputBlocks<FloatType: TensorNumeric & BinaryFloatingPoint>(
+           c.append(contentsOf: (0..<(attentionBlock[j] + 1)).map { _ in Input() })
+         }
+       } else {
+-        c = (0..<(attentionBlock[j] * (injectIPAdapterLengths.count + 1) * 2)).map { _ in Input() }
++        c = (0..<(attentionBlock[j] * ((injectIPAdapterLengths.count + 1) * 2 + RegionalPrompts.maskCount))).map { _ in Input() }
+         if isTemporalMixEnabled && attentionBlock[j] > 0 {
+           c.append(contentsOf: (0..<(attentionBlock[j] * 2 + 1)).map { _ in Input() })
+         }
+diff --git a/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift b/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift
+new file mode 100644
+index 00000000..ca00e4bf
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift
+@@ -0,0 +1,142 @@
++import Foundation
++import NNC
++
++// OneHandUI: regional prompts ("attention couple") for SDXL, used for NovelAI-style character
++// prompts. The prompt carries one base prompt and one prompt per region:
++//
++//   base prompt
++//   <|base 8x8:1,1,...|>                (optional base weight grid, default 1 everywhere)
++//   <|region 8x8:0,0.2,...|> region prompt
++//
++// and the negative prompt carries the same number of "<|region|> negative" parts. Each part is
++// encoded on its own and concatenated along the token axis. In the UNet's cross-attention every
++// part is attended separately and the results are blended with per-pixel weights from the grids
++// (bilinearly resized, normalized so the weights sum to 1 at every pixel).
++public struct RegionalPromptPlan: Equatable {
++  public struct Grid: Equatable {
++    public var width: Int
++    public var height: Int
++    public var values: [Float]
++  }
++  public var prompts: [String]  // 0 is the base prompt.
++  public var negativePrompts: [String]
++  public var grids: [Grid?]  // Same count as prompts; nil means weight 1 everywhere.
++  public var tokenRanges: [Range<Int>] = []  // Filled once the parts are encoded.
++
++  // What the UNet graph depends on (masks are fed as inputs, so their values may change).
++  public var graphSignature: [Range<Int>] { tokenRanges }
++}
++
++public enum RegionalPrompts {
++  nonisolated(unsafe) public static var current: RegionalPromptPlan? = nil
++  // Token ranges while the SDXL UNet graph is being built; nil builds the stock graph.
++  nonisolated(unsafe) public static var building: [Range<Int>]? = nil
++  // (height, width) of every cross-attention block that took mask inputs, in input order.
++  nonisolated(unsafe) public static var builtLevels: [(Int, Int)] = []
++
++  public static var maskCount: Int { building?.count ?? 0 }
++
++  private static func parseGrid(_ spec: Substring) -> RegionalPromptPlan.Grid? {
++    let spec = spec.trimmingCharacters(in: .whitespaces)
++    guard let colon = spec.firstIndex(of: ":") else { return nil }
++    let size = spec[..<colon].split(separator: "x")
++    guard size.count == 2, let w = Int(size[0]), let h = Int(size[1]), w > 0, h > 0 else {
++      return nil
++    }
++    let values = spec[spec.index(after: colon)...].split(separator: ",").map {
++      Float($0.trimmingCharacters(in: .whitespaces)) ?? 0
++    }
++    guard values.count == w * h else { return nil }
++    return RegionalPromptPlan.Grid(width: w, height: h, values: values)
++  }
++
++  // Splits "<|tag spec|> text" parts. Returns the leading text and the (spec, text) parts.
++  private static func split(_ text: String, tag: String) -> (String, [(Substring, String)]) {
++    let open = "<|\(tag)"
++    var parts = text.components(separatedBy: open)
++    let head = parts.removeFirst()
++    return (
++      head,
++      parts.map { part in
++        guard let end = part.range(of: "|>") else { return ("", part) }
++        return (part[..<end.lowerBound], String(part[end.upperBound...]))
++      }
++    )
++  }
++
++  private static func clean(_ text: String) -> String {
++    text.trimmingCharacters(in: .whitespacesAndNewlines)
++  }
++
++  // Strips the region markers. Returns the base prompts and the plan (nil without regions).
++  public static func parse(text: String, negativeText: String) -> (
++    String, String, RegionalPromptPlan?
++  ) {
++    guard text.contains("<|region") else { return (text, negativeText, nil) }
++    var (baseText, regions) = split(text, tag: "region")
++    var baseGrid: RegionalPromptPlan.Grid? = nil
++    let (beforeBase, baseParts) = split(baseText, tag: "base")
++    if let first = baseParts.first {
++      baseGrid = parseGrid(first.0)
++      baseText = beforeBase + baseParts.map { $0.1 }.joined()
++    }
++    let (baseNegative, negativeRegions) = split(negativeText, tag: "region")
++    var plan = RegionalPromptPlan(
++      prompts: [clean(baseText)], negativePrompts: [clean(baseNegative)], grids: [baseGrid])
++    for (i, region) in regions.enumerated() {
++      plan.prompts.append(clean(region.1))
++      plan.negativePrompts.append(i < negativeRegions.count ? clean(negativeRegions[i].1) : "")
++      plan.grids.append(parseGrid(region.0))
++    }
++    return (plan.prompts[0], plan.negativePrompts[0], plan)
++  }
++
++  // All parts in one prompt, one per line (Draw Things encodes lines separately).
++  public static func merged(_ plan: RegionalPromptPlan) -> (String, String) {
++    (
++      plan.prompts.filter { !$0.isEmpty }.joined(separator: "\n"),
++      plan.negativePrompts.filter { !$0.isEmpty }.joined(separator: "\n")
++    )
++  }
++
++  private static func sample(_ grid: RegionalPromptPlan.Grid?, x: Int, y: Int, width: Int, height: Int)
++    -> Float
++  {
++    guard let grid = grid else { return 1 }
++    let u = min(max((Float(x) + 0.5) / Float(width) * Float(grid.width) - 0.5, 0), Float(grid.width - 1))
++    let v = min(max((Float(y) + 0.5) / Float(height) * Float(grid.height) - 0.5, 0), Float(grid.height - 1))
++    let x0 = Int(u)
++    let y0 = Int(v)
++    let x1 = min(x0 + 1, grid.width - 1)
++    let y1 = min(y0 + 1, grid.height - 1)
++    let fx = u - Float(x0)
++    let fy = v - Float(y0)
++    let a = grid.values[y0 * grid.width + x0] * (1 - fx) + grid.values[y0 * grid.width + x1] * fx
++    let b = grid.values[y1 * grid.width + x0] * (1 - fx) + grid.values[y1 * grid.width + x1] * fx
++    return max(a * (1 - fy) + b * fy, 0)
++  }
++
++  // Normalized weights per part at a cross-attention resolution, each shaped [1, h * w, 1].
++  public static func masks<FloatType: TensorNumeric & BinaryFloatingPoint>(
++    plan: RegionalPromptPlan, height: Int, width: Int, of: FloatType.Type = FloatType.self
++  ) -> [Tensor<FloatType>] {
++    let count = plan.prompts.count
++    var weights = [[Float]](repeating: [Float](repeating: 0, count: height * width), count: count)
++    for y in 0..<height {
++      for x in 0..<width {
++        var total: Float = 0
++        for i in 0..<count {
++          let w = sample(plan.grids[i], x: x, y: y, width: width, height: height)
++          weights[i][y * width + x] = w
++          total += w
++        }
++        for i in 0..<count {
++          // Pixels no part covers fall back to the base prompt.
++          weights[i][y * width + x] =
++            total > 1e-6 ? weights[i][y * width + x] / total : (i == 0 ? 1 : 0)
++        }
++      }
++    }
++    return weights.map { Tensor<FloatType>($0.map { FloatType($0) }, .CPU, .HWC(1, height * width, 1)) }
++  }
++}

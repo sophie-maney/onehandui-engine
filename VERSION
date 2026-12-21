@@ -1,0 +1,6 @@
+Draw Things engine pin
+release: v26.1128.0
+commit: cb2d4c61d1b58816ce1843481e74293a240e5bf4
+source: https://github.com/drawthingsai/draw-things-community
+files: imageService.proto (Libraries/GRPC/Models/Sources/imageService), config.fbs (Libraries/DataModels/Sources)
+license: GPL-3.0
