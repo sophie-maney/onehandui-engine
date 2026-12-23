@@ -1,0 +1,184 @@
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index 185a3218..ec4b04a4 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -1180,10 +1180,22 @@ extension LocalImageGenerator {
+     RegionalPrompts.current = nil
+     let (baseText, baseNegativeText, regionalPlan) = RegionalPrompts.parse(
+       text: text, negativeText: negativeText)
+-    if let plan = regionalPlan {
++    if var plan = regionalPlan {
+       if modelVersion == .sdxlBase && plan.prompts.count > 1 && !configuration.tiledDiffusion {
+         text = baseText
+         negativeText = baseNegativeText
++        // OneHandUI: the IP-Adapters in the order the UNet injects them (canInjectControls).
++        plan.ipRegions = configuration.controls.compactMap { control in
++          guard let file = control.file, control.weight > 0,
++            ControlNetZoo.versionForModel(file) == modelVersion
++          else { return nil }
++          switch ControlNetZoo.typeForModel(file) {
++          case .ipadapterplus, .ipadapterfull, .ipadapterfaceidplus, .pulid:
++            return RegionalPrompts.ipRegion(targetBlocks: control.targetBlocks)
++          default:
++            return nil
++          }
++        }
+         RegionalPrompts.current = plan
+       } else {
+         (text, negativeText) = RegionalPrompts.merged(plan)
+@@ -2750,7 +2762,7 @@ extension LocalImageGenerator {
+         tiledDiffusion: tiledDiffusion, usesFlashAttention: usesFlashAttention,
+         startStep: startStep, endStep: endStep, controlMode: controlMode,
+         globalAveragePooling: globalAveragePooling, transformerBlocks: transformerBlocks,
+-        targetBlocks: control.targetBlocks.filter { !$0.hasPrefix("ref:") },
++        targetBlocks: control.targetBlocks.filter { !$0.hasPrefix("ref:") && !$0.hasPrefix("region:") },
+         imageEncoderVersion: imageEncoderVersion,
+         deviceProperties: DeviceCapability.deviceProperties, ipAdapterConfig: ipAdapterConfig,
+         firstStage: firstStage)
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+index 3beae5ec..4a330b08 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+@@ -642,6 +642,7 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
+   var modifier: SamplerModifier = .none
+   // OneHandUI: (height, width) of each cross-attention block taking regional prompt masks.
+   var regionalLevels: [(Int, Int)] = []
++  var regionalIPRegions: [Int] = []  // RegionalPrompts.buildingIPRegions the graph was built with
+   var yTileWeightsAndIndexes: [[(weight: Float, index: Int, offset: Int)]]? = nil
+   var xTileWeightsAndIndexes: [[(weight: Float, index: Int, offset: Int)]]? = nil
+   let isCancelled = ManagedAtomic<Bool>(false)
+@@ -1126,6 +1127,10 @@ extension UNetFromNNC {
+           plan.tokenRanges.last?.upperBound == tokenLengthCond
+         {
+           RegionalPrompts.building = plan.tokenRanges
++          // Only when every injected adapter has its entry, so masks and adapters line up.
++          RegionalPrompts.buildingIPRegions =
++            plan.ipRegions.count == injectControlsAndAdapters.injectIPAdapterLengths.count
++            ? plan.ipRegions : []
+         }
+         RegionalPrompts.builtLevels = []
+         (model, _, unetWeightMapper) =
+@@ -1141,7 +1146,9 @@ extension UNetFromNNC {
+             of: FloatType.self
+           )
+         regionalLevels = RegionalPrompts.builtLevels
++        regionalIPRegions = RegionalPrompts.buildingIPRegions
+         RegionalPrompts.building = nil
++        RegionalPrompts.buildingIPRegions = []
+         RegionalPrompts.builtLevels = []
+       }
+       unet = ModelBuilderOrModel.model(model)
+@@ -6236,7 +6243,8 @@ extension UNetFromNNC {
+       let key = level.0 * 100_000 + level.1
+       if cache[key] == nil {
+         cache[key] = RegionalPrompts.masks(
+-          plan: plan, height: level.0, width: level.1, of: FloatType.self
++          plan: plan, ipRegions: regionalIPRegions, height: level.0, width: level.1,
++          of: FloatType.self
+         ).map { graph.variable($0.toGPU(0)) }
+       }
+       newC.append(contentsOf: cache[key]!)
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
+index 46ceeb6c..f8546d36 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetXL.swift
+@@ -69,7 +69,7 @@ func CrossAttentionKeysAndValues(
+     let queries = toqueries(x).reshaped([b, hw, h, k])
+     let sdpaFlags: Functional.GEMMFlag =
+       upcastAttention ? [] : (usesFlashAttention == .quantized ? [.Int8] : [.Float16])
+-    let masks = ranges.map { _ in Input() }
++    let masks = (0..<RegionalPrompts.maskCount).map { _ in Input() }
+     var out: Model.IO? = nil
+     for (i, range) in ranges.enumerated() {
+       // One batch item at a time: a token range of one item is contiguous memory, which the
+@@ -94,14 +94,20 @@ func CrossAttentionKeysAndValues(
+     }
+     var result = out!
+     var ipKVs = [Input]()
+-    for _ in injectIPAdapterLengths {
++    var ipMask = ranges.count
++    for n in 0..<injectIPAdapterLengths.count {
+       let ipKeys = Input()
+       let ipValues = Input()
+-      result =
+-        result
+-        + ScaledDotProductAttention(scale: 1.0 / Float(k).squareRoot(), flags: sdpaFlags)(
+-          queries, ipKeys, ipValues
+-        ).reshaped([b, hw, h * k])
++      var ip = ScaledDotProductAttention(scale: 1.0 / Float(k).squareRoot(), flags: sdpaFlags)(
++        queries, ipKeys, ipValues
++      ).reshaped([b, hw, h * k])
++      // OneHandUI: an IP-Adapter given a region acts only in that part's area.
++      let region = n < RegionalPrompts.buildingIPRegions.count ? RegionalPrompts.buildingIPRegions[n] : -1
++      if region > 0, region < ranges.count, ipMask < masks.count {
++        ip = ip .* masks[ipMask]
++        ipMask += 1
++      }
++      result = result + ip
+       ipKVs.append(contentsOf: [ipKeys, ipValues])
+     }
+     let unifyheads = Dense(count: k * h, flags: flags)
+diff --git a/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift b/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift
+index ca00e4bf..9dab5e9b 100644
+--- a/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift
++++ b/Libraries/SwiftDiffusion/Sources/RegionalPrompts.swift
+@@ -24,7 +24,10 @@ public struct RegionalPromptPlan: Equatable {
+   public var tokenRanges: [Range<Int>] = []  // Filled once the parts are encoded.
+ 
+   // What the UNet graph depends on (masks are fed as inputs, so their values may change).
+-  public var graphSignature: [Range<Int>] { tokenRanges }
++  // OneHandUI: for each IP-Adapter, in injection order, the part whose area it acts on, or -1 for
++  // the whole image ("region:<part>" in its target_blocks). Set per request from the controls.
++  public var ipRegions: [Int] = []
++  public var graphSignature: [Range<Int>] { tokenRanges + ipRegions.map { $0..<$0 } }
+ }
+ 
+ public enum RegionalPrompts {
+@@ -34,7 +37,18 @@ public enum RegionalPrompts {
+   // (height, width) of every cross-attention block that took mask inputs, in input order.
+   nonisolated(unsafe) public static var builtLevels: [(Int, Int)] = []
+ 
+-  public static var maskCount: Int { building?.count ?? 0 }
++  // IP-Adapter regions while the graph is being built (RegionalPromptPlan.ipRegions).
++  nonisolated(unsafe) public static var buildingIPRegions: [Int] = []
++  // A mask per part for the prompt blend, then one per IP-Adapter that has a region. Every mask
++  // must be used: a model input nothing reads fails an assertion in ccv_cnnp_model_new.
++  public static var maskCount: Int {
++    guard let building = building else { return 0 }
++    return building.count + buildingIPRegions.filter { $0 > 0 && $0 < building.count }.count
++  }
++  // The "region:<part>" entries of a control's target_blocks, or -1.
++  public static func ipRegion(targetBlocks: [String]) -> Int {
++    targetBlocks.compactMap { $0.hasPrefix("region:") ? Int($0.dropFirst(7)) : nil }.first ?? -1
++  }
+ 
+   private static func parseGrid(_ spec: Substring) -> RegionalPromptPlan.Grid? {
+     let spec = spec.trimmingCharacters(in: .whitespaces)
+@@ -118,7 +132,8 @@ public enum RegionalPrompts {
+ 
+   // Normalized weights per part at a cross-attention resolution, each shaped [1, h * w, 1].
+   public static func masks<FloatType: TensorNumeric & BinaryFloatingPoint>(
+-    plan: RegionalPromptPlan, height: Int, width: Int, of: FloatType.Type = FloatType.self
++    plan: RegionalPromptPlan, ipRegions: [Int], height: Int, width: Int,
++    of: FloatType.Type = FloatType.self
+   ) -> [Tensor<FloatType>] {
+     let count = plan.prompts.count
+     var weights = [[Float]](repeating: [Float](repeating: 0, count: height * width), count: count)
+@@ -137,6 +152,17 @@ public enum RegionalPrompts {
+         }
+       }
+     }
++    // IP-Adapter masks, one per adapter with a region: the part's own grid weight, at most 1, not
++    // shared with the base prompt (normalized, a character's centre would get only about 0.6).
++    for region in ipRegions where region > 0 && region < count {
++      var ip = [Float](repeating: 0, count: height * width)
++      for y in 0..<height {
++        for x in 0..<width {
++          ip[y * width + x] = min(sample(plan.grids[region], x: x, y: y, width: width, height: height), 1)
++        }
++      }
++      weights.append(ip)
++    }
+     return weights.map { Tensor<FloatType>($0.map { FloatType($0) }, .CPU, .HWC(1, height * width, 1)) }
+   }
+ }

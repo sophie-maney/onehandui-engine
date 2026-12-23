@@ -7,6 +7,7 @@ Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a loc
   - `0002-regional-prompts.patch`
   - `0003-prompt-escapes.patch`
   - `0004-textual-inversions.patch`
+  - `0005-regional-ip-adapters.patch`
 - `dt-lora-import`: converts LoRAs to the engine's format with Draw Things' own importer (`dt-lora-import/`).
 
 Each release is named `engine-<id>`, where the id is a hash of the files here. The binaries are gzipped; OneHandUI checks them against the SHA-256s it pins.
