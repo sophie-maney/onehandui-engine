@@ -1,6 +1,6 @@
 # OneHandUI engine
 
-Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a local image generation app for Apple Silicon Macs. OneHandUI's setup downloads them from this repo's releases.
+Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a local image generation app for Apple Silicon Macs. OneHandUI's setup downloads them from this repo's releases. There is also an experimental [Linux image](#linux-nvidia-experimental) for NVIDIA GPUs.
 
 - `gRPCServerCLI`: the [Draw Things](https://github.com/drawthingsai/draw-things-community) gRPC server, v26.1128.0 (commit `cb2d4c61d1b58816ce1843481e74293a240e5bf4`), with OneHandUI's patches:
   - `0001-ip-adapter-reference-select.patch`
@@ -10,7 +10,7 @@ Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a loc
   - `0005-regional-ip-adapters.patch`
 - `dt-lora-import`: converts LoRAs to the engine's format with Draw Things' own importer (`dt-lora-import/`).
 
-Each release is named `engine-<id>`, where the id is a hash of the files here. The binaries are gzipped; OneHandUI checks them against the SHA-256s it pins.
+Each release is named `engine-<id>`, where the id is a hash of `VERSION`, `patches/` and `dt-lora-import/`. The binaries are gzipped; OneHandUI checks them against the SHA-256s it pins.
 
 ## Building them yourself
 
@@ -30,6 +30,27 @@ cd ../dt-lora-import
 swift build -c release
 ```
 
+## Linux (NVIDIA, experimental)
+
+`ghcr.io/sophie-maney/onehandui-engine` holds the same server for x86-64 Linux with CUDA, plus Draw Things' own import tools (`LoRAConverter` and `draw-things-cli`). **It hasn't been tested on a GPU yet.** It needs an NVIDIA driver from the 570 series or newer and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+
+```sh
+docker run --gpus all -p 127.0.0.1:7859:7859 -v <models folder>:/models -v onehandui-cuda-cache:/cache ghcr.io/sophie-maney/onehandui-engine
+```
+
+The server has no login, so keep its port on localhost.
+
+To build it from this repo (no GPU needed; the first build takes 1 to 2 hours and tens of GB). `linux/patches` holds what only the Linux build needs:
+
+```sh
+docker build --platform linux/amd64 -t engine-toolchain linux
+mkdir -p out
+docker run --rm --init --platform linux/amd64 -v engine-work:/work -v "$PWD/out:/out" \
+  -v "$PWD:/repo:ro" -e VENDOR=/repo -e JOBS=3 engine-toolchain bash /repo/linux/build.sh
+docker build --platform linux/amd64 -f linux/runtime.Dockerfile --build-arg TOOLCHAIN=engine-toolchain \
+  --build-context bin=out -t onehandui-engine linux
+```
+
 ## License
 
-GPL-3.0, like Draw Things (see `LICENSE.md`).
+GPL-3.0, like Draw Things (see `LICENSE.md`). The Linux image also contains NVIDIA's CUDA and cuDNN libraries, under NVIDIA's own licenses.

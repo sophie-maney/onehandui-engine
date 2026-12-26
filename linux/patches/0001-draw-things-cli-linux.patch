@@ -1,0 +1,476 @@
+diff --git a/Apps/DrawThingsCLI/DrawThingsCLI.swift b/Apps/DrawThingsCLI/DrawThingsCLI.swift
+index f9451838..358baeb5 100644
+--- a/Apps/DrawThingsCLI/DrawThingsCLI.swift
++++ b/Apps/DrawThingsCLI/DrawThingsCLI.swift
+@@ -46,6 +46,9 @@ import Trainer
+ #if canImport(ImageIO)
+   import ImageIO
+ #endif
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
+ 
+ private enum DrawThingsCLIError: LocalizedError {
+   case invalidModelsDirectory(String)
+@@ -3228,6 +3231,7 @@ private enum TerminalImageRenderer {
+     }
+ 
+     func update(tensor: Tensor<FloatType>) {
++      #if canImport(CoreGraphics)  // OneHandUI: no terminal previews on Linux
+       let previewImages = ImageConverter.cgImages(
+         fromLatent: tensor, canUseTAESD: true, version: modelVersion)
+       guard let previewImage = previewImages.0.first else { return }
+@@ -3250,6 +3254,7 @@ private enum TerminalImageRenderer {
+           context: context, data: image.data, size: image.size, columns: previewColumns,
+           rows: previewRows)
+       }
++      #endif
+     }
+ 
+     func renderFinalImage(path: String) throws -> Bool {
+@@ -3661,6 +3666,7 @@ private enum TerminalImageRenderer {
+     #endif
+   }
+ 
++  #if canImport(CoreGraphics)  // OneHandUI: terminal previews need CGImage
+   private static func rgbaData(from cgImage: CGImage) -> (data: Data, size: PixelSize)? {
+     let width = cgImage.width
+     let height = cgImage.height
+@@ -3677,7 +3683,9 @@ private enum TerminalImageRenderer {
+     context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+     return (Data(bytes), PixelSize(width: width, height: height))
+   }
++  #endif
+ 
++  #if canImport(CoreGraphics)  // OneHandUI: terminal previews need CGImage
+   private static func pngData(from cgImage: CGImage) -> Data? {
+     #if canImport(ImageIO)
+       guard
+@@ -3696,6 +3704,7 @@ private enum TerminalImageRenderer {
+       return nil
+     #endif
+   }
++  #endif
+ 
+   private static func base64Chunks(_ encoded: String, chunkSize: Int) -> [Substring] {
+     guard !encoded.isEmpty else { return [] }
+diff --git a/Libraries/ConfigurationZoo/Sources/ConfigurationZoo.swift b/Libraries/ConfigurationZoo/Sources/ConfigurationZoo.swift
+index 77db53d9..7ae63346 100644
+--- a/Libraries/ConfigurationZoo/Sources/ConfigurationZoo.swift
++++ b/Libraries/ConfigurationZoo/Sources/ConfigurationZoo.swift
+@@ -5,6 +5,10 @@ import Foundation
+ import ModelZoo
+ import ScriptDataModels
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ public struct ConfigurationZoo {
+   public struct Specification {
+     public var name: String
+diff --git a/Libraries/Downloader/BUILD b/Libraries/Downloader/BUILD
+index 9dfec7be..2b40f8b0 100644
+--- a/Libraries/Downloader/BUILD
++++ b/Libraries/Downloader/BUILD
+@@ -7,6 +7,7 @@ swift_library(
+     visibility = ["//visibility:public"],
+     deps = [
+         "//Libraries/ModelZoo",
++        "@SwiftCrypto//:Crypto",
+     ],
+ )
+ 
+diff --git a/Libraries/Downloader/Sources/ControlNetZoo+Downloads.swift b/Libraries/Downloader/Sources/ControlNetZoo+Downloads.swift
+index 77b6a2b4..aabfc178 100644
+--- a/Libraries/Downloader/Sources/ControlNetZoo+Downloads.swift
++++ b/Libraries/Downloader/Sources/ControlNetZoo+Downloads.swift
+@@ -1,6 +1,10 @@
+ import Foundation
+ import ModelZoo
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ extension ControlNetZoo {
+   public static func requestNetworkPayload() {
+     DispatchQueue.global(qos: .userInitiated).async {
+diff --git a/Libraries/Downloader/Sources/DownloaderSupport.swift b/Libraries/Downloader/Sources/DownloaderSupport.swift
+index 0e568e50..3fd7cfca 100644
+--- a/Libraries/Downloader/Sources/DownloaderSupport.swift
++++ b/Libraries/Downloader/Sources/DownloaderSupport.swift
+@@ -1,7 +1,22 @@
+-import CryptoKit
+-import Darwin
+ import Foundation
+ 
++// OneHandUI: Linux has no CryptoKit, Darwin or Objective-C autorelease pools.
++#if canImport(CryptoKit)
++  import CryptoKit
++#else
++  import Crypto
++#endif
++#if canImport(Darwin)
++  import Darwin
++#else
++  import Glibc
++
++  private func autoreleasepool<T>(invoking body: () throws -> T) rethrows -> T { try body() }
++#endif
++#if canImport(FoundationNetworking)
++  import FoundationNetworking
++#endif
++
+ public struct URLDownloadProbe {
+   public let expectedLength: Int64
+   public let etag: String?
+@@ -86,6 +101,12 @@ func posixError(_ code: Int32) -> Error {
+   return ResumableDownloader.DownloadError.unexpected
+ }
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: no CFNetwork on Linux
++  private let cfNetworkErrorDomain = "kCFErrorDomainCFNetwork"
++#else
++  private let cfNetworkErrorDomain = kCFErrorDomainCFNetwork as String
++#endif
++
+ func isTransientDownloadError(_ error: NSError) -> Bool {
+   if error.domain == NSURLErrorDomain {
+     let code = URLError.Code(rawValue: error.code)
+@@ -97,13 +118,13 @@ func isTransientDownloadError(_ error: NSError) -> Bool {
+       break
+     }
+   }
+-  if error.domain == NSPOSIXErrorDomain, error.code == 54 || error.code == 32 {
++  if error.domain == NSPOSIXErrorDomain, error.code == Int(ECONNRESET) || error.code == Int(EPIPE) {
+     return true
+   }
+-  if error.domain == kCFErrorDomainCFNetwork as String,
++  if error.domain == cfNetworkErrorDomain,
+     let underlyingError = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+     underlyingError.domain == NSPOSIXErrorDomain,
+-    underlyingError.code == 54 || underlyingError.code == 32
++    underlyingError.code == Int(ECONNRESET) || underlyingError.code == Int(EPIPE)
+   {
+     return true
+   }
+@@ -120,10 +141,12 @@ func isTransientHTTPStatusCode(_ statusCode: Int) -> Bool {
+ }
+ 
+ func excludeFromBackup(_ url: URL) {
+-  var url = url
+-  var resourceValues = URLResourceValues()
+-  resourceValues.isExcludedFromBackup = true
+-  try? url.setResourceValues(resourceValues)
++  #if canImport(Darwin)
++    var url = url
++    var resourceValues = URLResourceValues()
++    resourceValues.isExcludedFromBackup = true
++    try? url.setResourceValues(resourceValues)
++  #endif
+ }
+ 
+ func sha256Digest(_ data: Data) -> Data {
+diff --git a/Libraries/Downloader/Sources/LoRAZoo+Downloads.swift b/Libraries/Downloader/Sources/LoRAZoo+Downloads.swift
+index bcf1ec50..c3feeb5a 100644
+--- a/Libraries/Downloader/Sources/LoRAZoo+Downloads.swift
++++ b/Libraries/Downloader/Sources/LoRAZoo+Downloads.swift
+@@ -1,6 +1,10 @@
+ import Foundation
+ import ModelZoo
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ extension LoRAZoo {
+   public static func requestNetworkPayload() {
+     DispatchQueue.global(qos: .userInitiated).async {
+diff --git a/Libraries/Downloader/Sources/ModelZoo+Downloads.swift b/Libraries/Downloader/Sources/ModelZoo+Downloads.swift
+index 9cd48561..82aadacf 100644
+--- a/Libraries/Downloader/Sources/ModelZoo+Downloads.swift
++++ b/Libraries/Downloader/Sources/ModelZoo+Downloads.swift
+@@ -1,6 +1,10 @@
+ import Foundation
+ import ModelZoo
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ extension Notification.Name {
+   public static let didLoadCommunityModels = NSNotification.Name(
+     "com.draw-things.community-models-loaded")
+diff --git a/Libraries/Downloader/Sources/ResumableDownloader.swift b/Libraries/Downloader/Sources/ResumableDownloader.swift
+index ba034fd2..a30830b1 100644
+--- a/Libraries/Downloader/Sources/ResumableDownloader.swift
++++ b/Libraries/Downloader/Sources/ResumableDownloader.swift
+@@ -1,5 +1,9 @@
+ import Foundation
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ #if canImport(UIKit)
+   import UIKit
+ #endif
+diff --git a/Libraries/Downloader/Sources/SegmentedResumableDownloaderBackend.swift b/Libraries/Downloader/Sources/SegmentedResumableDownloaderBackend.swift
+index a828032e..3dd29230 100644
+--- a/Libraries/Downloader/Sources/SegmentedResumableDownloaderBackend.swift
++++ b/Libraries/Downloader/Sources/SegmentedResumableDownloaderBackend.swift
+@@ -1,5 +1,9 @@
+ import Foundation
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
+   private static let retryDelayNanoseconds: UInt64 = 2_000_000_000
+ 
+@@ -21,7 +25,9 @@ final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
+   private lazy var session: URLSession = {
+     let configuration = URLSessionConfiguration.default
+     configuration.httpMaximumConnectionsPerHost = connectionCount
+-    configuration.waitsForConnectivity = true
++    #if !canImport(FoundationNetworking)  // OneHandUI: read-only on Linux
++      configuration.waitsForConnectivity = true
++    #endif
+     return URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+   }()
+ 
+diff --git a/Libraries/Downloader/Sources/TextualInversionZoo+Downloads.swift b/Libraries/Downloader/Sources/TextualInversionZoo+Downloads.swift
+index 238bb998..c659c4a6 100644
+--- a/Libraries/Downloader/Sources/TextualInversionZoo+Downloads.swift
++++ b/Libraries/Downloader/Sources/TextualInversionZoo+Downloads.swift
+@@ -1,6 +1,10 @@
+ import Foundation
+ import ModelZoo
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++#endif
++
+ extension Notification.Name {
+   public static let didLoadCommunityEmbeddings = NSNotification.Name(
+     "com.draw-things.community-embeddings-loaded")
+diff --git a/Libraries/Downloader/Sources/URLSessionDownloadTaskResumableDownloaderBackend.swift b/Libraries/Downloader/Sources/URLSessionDownloadTaskResumableDownloaderBackend.swift
+index aa7a1ad9..f2cc7d3c 100644
+--- a/Libraries/Downloader/Sources/URLSessionDownloadTaskResumableDownloaderBackend.swift
++++ b/Libraries/Downloader/Sources/URLSessionDownloadTaskResumableDownloaderBackend.swift
+@@ -1,5 +1,11 @@
+ import Foundation
+ 
++#if canImport(FoundationNetworking)  // OneHandUI: URLSession on Linux
++  import FoundationNetworking
++
++  private let NSURLSessionDownloadTaskResumeData = URLSessionDownloadTaskResumeData
++#endif
++
+ final class URLSessionDownloadTaskResumableDownloaderBackend: NSObject, DownloadBackend {
+   private let remoteUrl: URL
+   private let localUrl: URL
+diff --git a/Libraries/Trainer/Sources/LoRATrainer.swift b/Libraries/Trainer/Sources/LoRATrainer.swift
+index abad97dc..e2be9995 100644
+--- a/Libraries/Trainer/Sources/LoRATrainer.swift
++++ b/Libraries/Trainer/Sources/LoRATrainer.swift
+@@ -3266,7 +3266,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -3276,7 +3276,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -3692,7 +3692,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -3702,7 +3702,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -4030,7 +4030,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -4040,7 +4040,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -4421,7 +4421,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -4431,7 +4431,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -4847,7 +4847,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -4857,7 +4857,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -5265,7 +5265,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -5275,7 +5275,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -5660,7 +5660,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             #else
+@@ -5670,7 +5670,7 @@ public struct LoRATrainer {
+             var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+             tensor.withUnsafeMutableBytes {
+               let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-              memset($0.baseAddress, 0, size)
++              memset($0.baseAddress!, 0, size)
+             }
+             return .final(tensor)
+           case .Float64, .Int32, .Int64, .UInt8:
+@@ -6519,7 +6519,7 @@ public struct LoRATrainer {
+                   var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+                   tensor.withUnsafeMutableBytes {
+                     let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                    memset($0.baseAddress, 0, size)
++                    memset($0.baseAddress!, 0, size)
+                   }
+                   return .final(tensor)
+                 #else
+@@ -6529,7 +6529,7 @@ public struct LoRATrainer {
+                 var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+                 tensor.withUnsafeMutableBytes {
+                   let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-                  memset($0.baseAddress, 0, size)
++                  memset($0.baseAddress!, 0, size)
+                 }
+                 return .final(tensor)
+               case .Float64, .Int32, .Int64, .UInt8:
+@@ -6612,7 +6612,7 @@ public struct LoRATrainer {
+                     var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+                     tensor.withUnsafeMutableBytes {
+                       let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                      memset($0.baseAddress, 0, size)
++                      memset($0.baseAddress!, 0, size)
+                     }
+                     return .final(tensor)
+                   #else
+@@ -6622,7 +6622,7 @@ public struct LoRATrainer {
+                   var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+                   tensor.withUnsafeMutableBytes {
+                     let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-                    memset($0.baseAddress, 0, size)
++                    memset($0.baseAddress!, 0, size)
+                   }
+                   return .final(tensor)
+                 case .Float64, .Int32, .Int64, .UInt8:
+@@ -6771,7 +6771,7 @@ public struct LoRATrainer {
+                   var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+                   tensor.withUnsafeMutableBytes {
+                     let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                    memset($0.baseAddress, 0, size)
++                    memset($0.baseAddress!, 0, size)
+                   }
+                   return .final(tensor)
+                 #else
+@@ -6781,7 +6781,7 @@ public struct LoRATrainer {
+                 var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+                 tensor.withUnsafeMutableBytes {
+                   let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-                  memset($0.baseAddress, 0, size)
++                  memset($0.baseAddress!, 0, size)
+                 }
+                 return .final(tensor)
+               case .Float64, .Int32, .Int64, .UInt8:
+@@ -6836,7 +6836,7 @@ public struct LoRATrainer {
+                 var tensor = Tensor<Float16>(.CPU, format: format, shape: shape)
+                 tensor.withUnsafeMutableBytes {
+                   let size = shape.reduce(MemoryLayout<Float16>.size, *)
+-                  memset($0.baseAddress, 0, size)
++                  memset($0.baseAddress!, 0, size)
+                 }
+                 return .final(tensor)
+               #else
+@@ -6846,7 +6846,7 @@ public struct LoRATrainer {
+               var tensor = Tensor<Float32>(.CPU, format: format, shape: shape)
+               tensor.withUnsafeMutableBytes {
+                 let size = shape.reduce(MemoryLayout<Float32>.size, *)
+-                memset($0.baseAddress, 0, size)
++                memset($0.baseAddress!, 0, size)
+               }
+               return .final(tensor)
+             case .Float64, .Int32, .Int64, .UInt8:
