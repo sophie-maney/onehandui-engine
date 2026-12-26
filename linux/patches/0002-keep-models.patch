@@ -1,0 +1,127 @@
+diff --git a/Apps/gRPCServerCLI/gRPCServerCLI.swift b/Apps/gRPCServerCLI/gRPCServerCLI.swift
+index 9daec224..45b47753 100644
+--- a/Apps/gRPCServerCLI/gRPCServerCLI.swift
++++ b/Apps/gRPCServerCLI/gRPCServerCLI.swift
+@@ -357,6 +357,13 @@ struct gRPCServerCLI: ParsableCommand {
+   @Option(name: .shortAndLong, help: "The weights cache size in GiB.")
+   var weightsCache: Int = 0
+ 
++  // OneHandUI
++  @Flag(
++    help:
++      "Keep the SD / SDXL models of the last image on the GPU. Faster, but takes about 10 GB of video memory for SDXL, more with large images."
++  )
++  var keepModels = false
++
+   @Flag(help: "Debug flag for the verbose model inference logging.")
+   var debug = false
+ 
+@@ -535,6 +542,7 @@ struct gRPCServerCLI: ParsableCommand {
+       DeviceCapability.isFreadPreferred = true  // This will not do mmap but use fread when needed.
+     }
+     DeviceCapability.maxTotalWeightsCacheSize = UInt64(weightsCache) * 1_024 * 1_024 * 1_024
++    ModelPreloader.keepsModels = keepModels
+     try self.runAndBlock(
+       name: name, address: address, port: port, TLS: !noTLS,
+       serverLoRALoader: serverLoRALoader)
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index ec4b04a4..4e1347be 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -1173,6 +1173,18 @@ extension LocalImageGenerator {
+         ModelZoo.isModelDownloaded($0) ? $0 : nil
+       }) ?? ModelZoo.defaultSpecification.file
+     let modelVersion = ModelZoo.versionForModel(file)
++    // OneHandUI: --keep-models.
++    modelPreloader.willGenerate(file: file)
++    let requestCancellation = cancellation
++    let cancellation: (@escaping () -> Void) -> Void = { [modelPreloader] cancel in
++      requestCancellation {
++        modelPreloader.didCancel()
++        cancel()
++      }
++    }
++    // The server also cancels a request when it closes, so after a finished image too. That must
++    // not reach the kept models.
++    defer { requestCancellation {} }
+     // OneHandUI: regional prompts (character prompts). SDXL attends each part in its own
+     // region; other models get all parts as one prompt, one line each.
+     var text = text
+diff --git a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+index 84356266..0754bba6 100644
+--- a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
++++ b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+@@ -64,6 +64,14 @@ public final class ModelPreloader {
+   #else
+     public private(set) var preloadState: PreloadState = .preloadDone
+   #endif
++  // OneHandUI: the server's --keep-models. Keep the SD / SDXL models of the last image on the GPU,
++  // so the next one with the same models doesn't load and compile them again. Set before the
++  // generator is made. The server has no configuration to watch, so each request tells its model.
++  nonisolated(unsafe) public static var keepsModels = false
++  private static var defaultMode: Int {
++    keepsModels ? 1 : (DeviceCapability.keepModelPreloaded ? 2 : 0)
++  }
++  private let wasCancelled = ManagedAtomic<Bool>(false)
+   private let queue: DispatchQueue
+   private let weightsCache: WeightsCache
+   private var workspace: Workspace
+@@ -189,7 +197,7 @@ public final class ModelPreloader {
+     }
+     let mode =
+       workspace.dictionary["keep_model_in_memory", Int.self]
+-      ?? (DeviceCapability.keepModelPreloaded ? 2 : 0)
++      ?? Self.defaultMode
+     self.mode = Mode.from(mode)
+     queue.async { [weak self] in
+       guard let self = self else { return }
+@@ -397,6 +405,20 @@ extension ModelPreloader {
+ }
+ 
+ extension ModelPreloader {
++  // OneHandUI: called before each image (--keep-models).
++  func willGenerate(file: String) {
++    guard Self.keepsModels else { return }
++    // A cancelled model stays cancelled, so it can't make another image.
++    let wasCancelled = wasCancelled.exchange(false, ordering: .acquiringAndReleasing)
++    guard wasCancelled || modelFile != file else { return }
++    // Also makes room for the other model before it is loaded.
++    removeAllCache()
++    modelFile = file
++  }
++  func didCancel() {
++    wasCancelled.store(true, ordering: .releasing)
++  }
++
+   private var isEnabled: Bool {
+     #if targetEnvironment(simulator)
+       return false
+@@ -1014,7 +1036,7 @@ extension ModelPreloader {
+ 
+   func updateKeepModelInMemory(_ value: Int?) {
+     dispatchPrecondition(condition: .onQueue(queue))
+-    let value = value ?? (DeviceCapability.keepModelPreloaded ? 2 : 0)
++    let value = value ?? Self.defaultMode
+     let newMode = Mode.from(value)
+     guard mode != newMode else { return }
+     mode = newMode
+@@ -1452,8 +1474,17 @@ extension ModelPreloader {
+         weightsCache.attach(sampler.filePath + sampler.suffix, from: model.parameters)
+       }
+       return try x.get().x
+-    case .kandinsky21, .pixart, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,
+-      .wurstchenStageB, .wurstchenStageC:
++    case .sdxlBase, .ssd1b, .v1, .v2:
++      // OneHandUI: --weights-cache for SD / SDXL too, else each image reads the model from disk.
++      // Not with ControlNets, since some change the weights, nor with unified memory.
++      let x = try x.get()
++      if !DeviceCapability.isUMA, !sampler.injectControls, let unet = x.unets[0],
++        sampler.lora.isEmpty || unet.didRunLoRASeparately, let model = unet.model
++      {
++        weightsCache.attach(sampler.filePath + sampler.suffix, from: model.parameters)
++      }
++      return x.x
++    case .kandinsky21, .pixart, .sdxlRefiner, .svdI2v, .wurstchenStageB, .wurstchenStageC:
+       return try x.get().x
+     }
+   }

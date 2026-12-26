@@ -79,6 +79,8 @@ build --spawn_strategy=local
 build --disk_cache=$WORK/cache
 build --local_resources=memory=$RAM_MB
 common --repository_cache=$WORK/repos
+# On a Mac (Rosetta), fetching on its worker threads hung: Bazel missed that a helper had ended.
+common --experimental_worker_for_repo_fetching=off
 RC
 
 build() {

@@ -1,0 +1,87 @@
+diff --git a/Vendors/CCV/BUILD b/Vendors/CCV/BUILD
+new file mode 100644
+index 00000000..bf18c295
+--- /dev/null
++++ b/Vendors/CCV/BUILD
+@@ -0,0 +1 @@
++exports_files(["onehandui.patch"])
+diff --git a/Vendors/CCV/onehandui.patch b/Vendors/CCV/onehandui.patch
+new file mode 100644
+index 00000000..1ab16019
+--- /dev/null
++++ b/Vendors/CCV/onehandui.patch
+@@ -0,0 +1,53 @@
++diff --git a/lib/BUILD.bazel b/lib/BUILD.bazel
++index 0860146d..09ef88c6 100644
++--- a/lib/BUILD.bazel
+++++ b/lib/BUILD.bazel
++@@ -391,6 +391,9 @@ cuda_library(
++ 		"nnc/gpu/3rdparty/flash_attn/**/*.cuh",
++ 	]),
++ 	copts = ccv_default_copts() + ["-nvcc_options", "expt-relaxed-constexpr"],
+++	# OneHandUI: layer_norm/ln_fwd_*.cu are only reached through the table they register
+++	# themselves in at start, so without this the linker leaves them out.
+++	alwayslink = True,
++ 	deps = [
++ 		":cutlass_headers",
++ 		"@local_config_ccv//config:cuda_deps"
++diff --git a/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h b/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h
++index 0d685198..898db930 100644
++--- a/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h
+++++ b/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h
++@@ -157,8 +157,14 @@ static int _ccv_nnc_flash_norm_configure(layer_norm::LaunchParams<layer_norm::Fw
++ 			launch_params.params.ctas_per_col = config_cache[i].ctas_per_col;
++ 			return 1;
++ 		}
++-	cudaDeviceProp props = {};
++-	CUDA_ENFORCE(cudaGetDeviceProperties(&props, device));
+++	// OneHandUI: this query takes over a millisecond, and a size without a kernel gets here every time.
+++	static __thread cudaDeviceProp props;
+++	static __thread int props_device = -1;
+++	if (props_device != device)
+++	{
+++		CUDA_ENFORCE(cudaGetDeviceProperties(&props, device));
+++		props_device = device;
+++	}
++ 	launch_params.props = &props;
++ 	if (!layer_norm::run_layer_norm_fwd(launch_params, info.weight_type, info.input_type, info.input_type, info.input_type, info.cols, true))
++ 		return 0;
++diff --git a/lib/nnc/gpu/3rdparty/flash_attn/layer_norm/ln_api.cu b/lib/nnc/gpu/3rdparty/flash_attn/layer_norm/ln_api.cu
++index 54c5a145..e69df734 100644
++--- a/lib/nnc/gpu/3rdparty/flash_attn/layer_norm/ln_api.cu
+++++ b/lib/nnc/gpu/3rdparty/flash_attn/layer_norm/ln_api.cu
++@@ -2,8 +2,11 @@
++ 
++ namespace layer_norm {
++ 
++-FwdRegistry FWD_FUNCS, PARALLEL_FWD_FUNCS;
++-BwdRegistry BWD_FUNCS, PARALLEL_BWD_FUNCS;
+++// OneHandUI: made before the kernels in the other files register themselves here.
+++__attribute__((init_priority(200))) FwdRegistry FWD_FUNCS;
+++__attribute__((init_priority(200))) FwdRegistry PARALLEL_FWD_FUNCS;
+++__attribute__((init_priority(200))) BwdRegistry BWD_FUNCS;
+++__attribute__((init_priority(200))) BwdRegistry PARALLEL_BWD_FUNCS;
++ 
++ static uint64_t get_key(DataType wtype, DataType itype, DataType rtype, DataType otype, DataType ctype, uint32_t hidden_size)
++ {
+diff --git a/WORKSPACE.linux b/WORKSPACE.linux
+index db873673..0f207817 100644
+--- a/WORKSPACE.linux
++++ b/WORKSPACE.linux
+@@ -134,6 +134,16 @@ git_repository(
+     shallow_since = "1795548978 -0500",
+ )
+ 
++# OneHandUI: before s4nnc_deps(), which would add the same commit without the patch.
++git_repository(
++    name = "ccv",
++    commit = "72be6f75b62de7f504e38bf5fa6589952f7a68c4",
++    patch_args = ["-p1"],
++    patches = ["//Vendors/CCV:onehandui.patch"],
++    remote = "https://github.com/liuliu/ccv.git",
++    shallow_since = "1795547765 -0500",
++)
++
+ load("@s4nnc//:deps.bzl", "s4nnc_deps", "s4nnc_extra_deps")
+ 
+ s4nnc_deps()
