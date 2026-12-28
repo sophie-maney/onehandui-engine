@@ -7,10 +7,10 @@ index 00000000..bf18c295
 +exports_files(["onehandui.patch"])
 diff --git a/Vendors/CCV/onehandui.patch b/Vendors/CCV/onehandui.patch
 new file mode 100644
-index 00000000..1ab16019
+index 00000000..bfe15410
 --- /dev/null
 +++ b/Vendors/CCV/onehandui.patch
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,70 @@
 +diff --git a/lib/BUILD.bazel b/lib/BUILD.bazel
 +index 0860146d..09ef88c6 100644
 +--- a/lib/BUILD.bazel
@@ -25,6 +25,23 @@ index 00000000..1ab16019
 + 	deps = [
 + 		":cutlass_headers",
 + 		"@local_config_ccv//config:cuda_deps"
++diff --git a/lib/nnc/cmd/blas/gpu/ccv_nnc_gemm_gpu_cublas.cu b/lib/nnc/cmd/blas/gpu/ccv_nnc_gemm_gpu_cublas.cu
++index 122f36c4..3e16bf0e 100644
++--- a/lib/nnc/cmd/blas/gpu/ccv_nnc_gemm_gpu_cublas.cu
+++++ b/lib/nnc/cmd/blas/gpu/ccv_nnc_gemm_gpu_cublas.cu
++@@ -396,8 +396,10 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
++ 		ccv_nnc_compat_decode_qx(w->data.u8, w_params, w_data, stream_context);
++ 	}
++ 	// Check if we can shortcut this and use dequantize_mul_mat_vec which will be faster for gmmv.
++-	if (CCV_IS_TENSOR_CONTIGUOUS(a) && a_datatype == CCV_16F && a_batch_size == 1 &&
++-		CCV_IS_TENSOR_CONTIGUOUS(w) && w_datatype == CCV_16F && w_batch_size == 1 &&
+++	// OneHandUI: the batch size leaves out dimensions before the third from last. With those, as in
+++	// [2, 1, 1, 320], this would only multiply the first vector and leave the others unwritten.
+++	if (CCV_IS_TENSOR_CONTIGUOUS(a) && a_datatype == CCV_16F && a_batch_size == 1 && ccv_nnc_tensor_count(a->info) == (size_t)a_rows * a_cols &&
+++		CCV_IS_TENSOR_CONTIGUOUS(w) && w_datatype == CCV_16F && w_batch_size == 1 && ccv_nnc_tensor_count(w->info) == (size_t)w_rows * w_cols &&
++ 		(!bias || (bias->info.datatype == CCV_16F && CCV_IS_TENSOR_CONTIGUOUS(bias))) &&
++ 		((a_rows == 1 && transpose_w && (w_cols % GGML_CUDA_DMMV_X) == 0) || (!transpose_a && w_cols == 1 && (a_rows % GGML_CUDA_DMMV_X) == 0)))
++ 	{
 +diff --git a/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h b/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h
 +index 0d685198..898db930 100644
 +--- a/lib/nnc/cmd/norm/gpu/ccv_nnc_flash_norm_gpu.h
