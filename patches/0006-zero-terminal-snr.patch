@@ -1,0 +1,51 @@
+diff --git a/Libraries/SwiftDiffusion/Sources/Denoiser.swift b/Libraries/SwiftDiffusion/Sources/Denoiser.swift
+index ad93167e..2fbfdb52 100644
+--- a/Libraries/SwiftDiffusion/Sources/Denoiser.swift
++++ b/Libraries/SwiftDiffusion/Sources/Denoiser.swift
+@@ -51,11 +51,19 @@ public enum Denoiser {
+       public var linearEnd: Double
+       public var timesteps: Int
+       public var linspace: Linspace
+-      public init(linearStart: Double, linearEnd: Double, timesteps: Int, linspace: Linspace) {
++      // OneHandUI: zero terminal SNR (Lin et al. 2023), for v-prediction models trained with it
++      // (NoobAI v-pred and its merges). JSON key `zero_terminal_snr`; the name is spelled so that
++      // convertFromSnakeCase maps to it.
++      public var zeroTerminalSnr: Bool?
++      public init(
++        linearStart: Double, linearEnd: Double, timesteps: Int, linspace: Linspace,
++        zeroTerminalSnr: Bool? = nil
++      ) {
+         self.linearStart = linearStart
+         self.linearEnd = linearEnd
+         self.timesteps = timesteps
+         self.linspace = linspace
++        self.zeroTerminalSnr = zeroTerminalSnr
+       }
+       private var betas: [Double] {  // Linear for now.
+         var betas = [Double]()
+@@ -75,10 +83,24 @@ public enum Denoiser {
+       }
+       public var alphasCumprod: [Double] {
+         var cumprod: Double = 1
+-        return betas.map {
++        let alphasCumprod = betas.map {
+           cumprod *= 1 - $0
+           return cumprod
+         }
++        // OneHandUI: zero terminal SNR. Shift and scale sqrt(alphasCumprod) so the first value is
++        // kept and the last becomes 0, then keep the last just above 0 so its sigma stays finite
++        // (≈ 4500), as ComfyUI's and Forge's rescale_zero_terminal_snr_sigmas do.
++        guard zeroTerminalSnr == true, let first = alphasCumprod.first,
++          let last = alphasCumprod.last
++        else { return alphasCumprod }
++        let sqrtFirst = first.squareRoot()
++        let sqrtLast = last.squareRoot()
++        var rescaled = alphasCumprod.map {
++          let s = ($0.squareRoot() - sqrtLast) * sqrtFirst / (sqrtFirst - sqrtLast)
++          return s * s
++        }
++        rescaled[rescaled.count - 1] = 4.8973451890853435e-08
++        return rescaled
+       }
+     }
+   }

@@ -8,6 +8,7 @@ Prebuilt binaries for [OneHandUI](https://github.com/onehandui/onehandui), a loc
   - `0003-prompt-escapes.patch`
   - `0004-textual-inversions.patch`
   - `0005-regional-ip-adapters.patch`
+  - `0006-zero-terminal-snr.patch`
 - `dt-lora-import`: converts LoRAs to the engine's format with Draw Things' own importer (`dt-lora-import/`).
 
 Each Mac release is named `engine-<id>`, where the id is a hash of `VERSION`, `patches/` and `dt-lora-import/`. The binaries are gzipped; OneHandUI checks them against the SHA-256s it pins.
